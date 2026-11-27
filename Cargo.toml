@@ -1,0 +1,41 @@
+[package]
+name = "demarc"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Audio media receiver and protocol-adapter layer for FreeSWITCH (mod_audio_stream / mod_audio_fork)."
+repository = "https://github.com/tonyuki/demarc"
+readme = "README.md"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "fs", "io-util"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3"
+bytes = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+metrics = "0.23"
+metrics-exporter-prometheus = { version = "0.15", default-features = false, features = ["http-listener"] }
+anyhow = "1"
+thiserror = "1"
+clap = { version = "4", features = ["derive"] }
+hound = "3"
+base64 = "0.22"
+uuid = { version = "1", features = ["v4"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots"] }
+flacenc = { version = "0.5", default-features = false }
+# Pinned to 2.1.0: later 2.x releases depend on metrics 0.24, which mismatches metrics 0.23 / exporter 0.15.
+metrics-process = "=2.1.0"
+
+[dev-dependencies]
+# Paused time for the breaker and give-up tests: exact timing however loaded the machine.
+tokio = { version = "1", features = ["test-util"] }
+claxon = "0.4.3"
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

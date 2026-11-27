@@ -1,0 +1,225 @@
+# demarc configuration
+# Every value can be overridden by an environment variable:
+#   DEMARC__<SECTION>__<KEY>
+#     e.g. DEMARC__SERVER__LISTEN=127.0.0.1:9000
+#          DEMARC__RESULTS__MAX_FILE_BYTES=32MiB
+#   DEMARC__ADAPTER__<NAME_OR_TYPE>__<KEY>
+#   DEMARC__ADAPTER__<NAME_OR_TYPE>__RESULTS__<KEY>                      (single sink)
+#   DEMARC__ADAPTER__<NAME_OR_TYPE>__RESULTS__<SINK_NAME_OR_KIND>__<KEY> (multi-sink)
+#     e.g. DEMARC__ADAPTER__DEEPGRAM__RESULTS__DIR__DIR=/mnt/transcripts
+#          DEMARC__ADAPTER__DEEPGRAM__RESULTS__LIVE_WS__INCLUDE_PARTIALS=false
+# Match by `name` or adapter `type` / sink kind (`dir`, `http`, `ws`); 0 or >1 matches fail at boot.
+
+[server]
+# Address the WebSocket server listens on. The sender (mod_audio_stream /
+# mod_audio_fork) connects here as a client. Loopback by default: set it to a routable
+# address (e.g. "0.0.0.0:8080") only together with auth_token and/or allow_cidrs below.
+# The ingest hop is cleartext ws://; terminate TLS in front of demarc (nginx, Caddy,
+# HAProxy, a service mesh) if the sender is not on the same host or a private network.
+listen = "127.0.0.1:8080"
+path = "/audio"
+# Optional shared secret. The sender takes only a URL, so put it there:
+#   ws://demarc-host:8080/audio?token=<secret>
+# A header also works: "Authorization: Bearer <secret>" or "X-Demarc-Token: <secret>".
+# Wrong or missing -> HTTP 401. Over plain ws:// the token is readable on the wire.
+# In the URL, percent-encode anything outside [A-Za-z0-9-._~] ("+" is not read as a space).
+# auth_token = "${DEMARC_INGEST_TOKEN}"
+# Optional source allowlist; a peer outside it is dropped before the handshake.
+# allow_cidrs = ["10.0.0.0/8", "fd00::/8", "192.0.2.17"]
+# Reject new sessions past this many concurrent calls with HTTP 503 (admission control). 0 = unlimited.
+max_sessions = 2000
+# Reject (close 1008) any session whose metadata lacks a valid sample_rate or channels,
+# including one that sends no metadata frame. Off: the missing field takes its default
+# (sample_rate 8000, channels 1), with a warning and a count in
+# demarc_sessions_metadata_defaulted_total{field}. A 16 kHz or stereo stream without that
+# metadata is then recorded and transcribed as 8 kHz or mono.
+strict_metadata = false
+# The durations below must be greater than zero.
+ping_interval = "10s"
+session_idle_timeout = "30s"
+# Both optional, off by default: a sender that answers pings but sends no audio (or a call
+# that never ends) otherwise holds a session slot and its downstream connections forever.
+# Each is checked every ping_interval, so it fires up to one interval late. When one fires,
+# demarc logs the reason with the call_id, sends a Close (Policy) and drains normally.
+# no_audio_timeout = "60s"          # no non-empty binary frame for this long, sockets still alive
+# max_session_duration = "4h"       # hard cap on one session's age
+# On SIGTERM/SIGINT: how long in-flight sessions get to drain their buffers.
+drain_deadline = "10s"
+# Largest WebSocket message accepted from the sender; a bigger one disconnects it.
+# Byte sizes take a bare integer or a unit: B, KiB, MiB, GiB (or decimal KB, MB, GB).
+# mod_audio_stream sends one 20 ms frame per message, far below this. mod_audio_fork
+# sends its whole buffer as ONE message after a stall: rate x channels x 2 bytes x
+# MOD_AUDIO_FORK_BUFFER_SECS, e.g. 16 kHz stereo x 2 s = 128 KB. With mod_audio_fork
+# at stereo, >= 24 kHz, or a buffer of 3 s or more, raise this to "2MiB".
+max_message_bytes = "64KiB"
+
+[buffer]
+# Per-session bounded buffer between the WS reader and the adapter.
+# Sized in audio frames (one frame = one binary WS message, typically 20 ms of L16).
+capacity_frames = 250            # ~5 s at 20 ms/frame; 1..=100000
+# Worst-case memory = capacity_frames * frame_bytes * max_sessions.
+# Policy when the adapter can't keep up. Either way demarc keeps reading the sender,
+# so nothing backs up into FreeSWITCH, and every dropped frame is counted.
+#   "drop_oldest" — favour freshness (real-time STT): a capacity_frames window,
+#                   evicting the oldest frame when full
+#   "buffer"      — favour completeness (recording): hold up to max_queue_bytes,
+#                   dropping new frames only once that is full
+overflow = "drop_oldest"
+# overflow = "buffer" only: what one adapter's queue may hold for one call (4 MiB is
+# ~2 min of 16 kHz mono), and what all such queues in the process may hold together.
+# Must be at least [server].max_message_bytes and max_queue_bytes respectively.
+max_queue_bytes = "4MiB"
+max_total_bytes = "512MiB"
+# What vendor results ([adapter.results], below) all calls may have queued together; its
+# own budget, separate from audio's. A record that doesn't fit is dropped and counted.
+max_results_bytes = "32MiB"
+# Any adapter below can override the policy above with its own `overflow` key, e.g.
+# `overflow = "buffer"` on the recorder while an STT vendor stays on "drop_oldest".
+
+[results]
+# Process-wide defaults inherited by every [adapter.results] / [[adapter.results]] sink
+# that leaves the corresponding key unset. All overridable via DEMARC__RESULTS__<KEY>.
+format = "normalized"            # "normalized" (default) | "raw"
+# include_partials = false       # omit for transport-aware default: true for ws(s)://,
+                                 # false for http(s):// and dir
+max_file_bytes = "16MiB"         # per-call cap for `dir` sinks (0 = unlimited)
+queue_records = 64               # records one call may have waiting per sink (1..=4096)
+timeout = "5s"                   # per HTTP POST or WS connect/send timeout
+
+# ── Adapters ────────────────────────────────────────────────────────────────
+# One [[adapter]] block per downstream. List more than one to fan out
+# (e.g. an STT vendor AND a recorder); each gets its own buffer and backpressure.
+
+# --- file adapter (used by the quickstart demo) ---
+[[adapter]]
+type = "file"
+dir = "/data/recordings"
+format = "wav"                   # "wav" | "raw"
+filename_template = "{call_id}.wav"
+# A recording is written as "<name>.part" and renamed to "<name>" when the call closes, so
+# a file under its final name is complete. The WAV header is refreshed with every chunk
+# write and at least every 5 s, so a crash leaves a readable .part. At startup, leftover .part files are logged, not touched.
+# fsync = true   # fsync the file and directory before the rename (default false)
+# Recordings shouldn't be lossy: let this adapter buffer even if [buffer].overflow is
+# "drop_oldest" (optional; omit to use [buffer].overflow).
+# overflow = "buffer"
+
+# --- websocket passthrough (a downstream you control that speaks L16) ---
+# [[adapter]]
+# type = "websocket"
+# url = "wss://your-backend.example.com/ingest"
+# auth_header = "Authorization: Bearer ${DEMARC_BACKEND_TOKEN}"
+# overflow = "drop_oldest"       # optional per-adapter override of [buffer].overflow
+# [adapter.reconnect]
+# initial = "250ms"
+# max = "10s"
+# multiplier = 2.0
+# jitter = 0.2                   # ±20% — prevents thundering-herd reconnects
+
+# --- deepgram (speaks Deepgram's streaming protocol; vendor does the STT) ---
+# [[adapter]]
+# name = "deepgram"              # optional; used to disambiguate DEMARC__ADAPTER__<NAME>__... overrides
+# type = "deepgram"
+# api_key = "${DEEPGRAM_API_KEY}"
+# model = "nova-2-phonecall"
+# language = "en"
+# overflow = "drop_oldest"       # optional per-adapter override of [buffer].overflow
+# # Where Deepgram's transcripts go. Without any sink block they are only logged at debug.
+# # Use a single [adapter.results] table or repeat [[adapter.results]] to fan out from one
+# # STT connection to multiple destinations. Each sink sets exactly one of `dir` or `url`
+# # (`ws://`, `wss://`, `http://`, `https://`). Normalized mode (default) emits
+# # session.start -> transcript.delta (when include_partials=true) / transcript.final /
+# # vendor.error -> session.end; `format = "raw"` emits vendor JSON wrapped in the raw
+# # envelope without lifecycle events.
+# #
+# # 1) Live generic WebSocket consumer (include_partials defaults to true for ws/wss):
+# [[adapter.results]]
+# name = "live-ws"
+# url = "wss://your-app.example.com/transcripts/stream"
+# auth_header = "Authorization: Bearer ${DEMARC_RESULTS_TOKEN}"
+# #
+# # 2) Per-call crash-safe NDJSON archive (include_partials defaults to false; writes
+# #    <name>.part and atomically publishes <name> on close; bounded by max_file_bytes):
+# [[adapter.results]]
+# name = "archive"
+# dir = "/data/transcripts"
+# filename_template = "{call_id}.ndjson"
+# max_file_bytes = "16MiB"       # 0 = unlimited; excess transcripts drop as reason="file_limit"
+# fsync = false                  # fsync file and directory before publish
+# #
+# # 3) HTTP webhook (include_partials defaults to false; POSTs application/json with
+# #    X-Demarc-Call-Id, X-Demarc-Adapter, X-Demarc-Event headers; retried up to 3 attempts):
+# [[adapter.results]]
+# name = "webhook"
+# url = "https://your-app.example.com/webhooks/transcripts"
+# auth_header = "Authorization: Bearer ${DEMARC_WEBHOOK_TOKEN}"
+# timeout = "5s"
+
+# --- openai-realtime ---
+# [[adapter]]
+# name = "openai"                # optional; for DEMARC__ADAPTER__<NAME>__... env overrides
+# type = "openai-realtime"
+# api_key = "${OPENAI_API_KEY}"
+# # Transcription-only: connects with ?intent=transcription and sends a session.update
+# # (audio/pcm 24 kHz, server_vad) first on every connection.
+# # BREAKING: this key was `model` (a URL query parameter for a conversation session).
+# # `model` is now rejected at boot as an unknown field; rename it to transcription_model.
+# # The model must accept server_vad, because this adapter never sends
+# # input_audio_buffer.commit. gpt-transcribe (default) accepts server_vad (verified live);
+# # gpt-live-transcribe (verified live) and gpt-realtime-whisper (per docs) do not.
+# transcription_model = "gpt-transcribe"   # the default
+# overflow = "drop_oldest"       # optional per-adapter override of [buffer].overflow
+# # [adapter.results] / [[adapter.results]] works identically to deepgram above
+# # (adapter = "openai-realtime"); OpenAI `error` and
+# # `conversation.item.input_audio_transcription.failed` events emit `vendor.error`
+# # (normalized) or raw records (`format = "raw"`), and are always logged at warn.
+
+# --- segment (fixed-length pieces of audio POSTed to your endpoint, for post-call / batch STT) ---
+# Each call is cut into `length` pieces of audio; each piece is one HTTP POST. The final piece
+# can be shorter; a call with no audio sends nothing. The body depends on `format`:
+#   pcm_base64  application/json, an object (no fixed field order) with "call_id", "segment",
+#               "start_ms", "duration_ms", "last", "encoding": "pcm_s16le", "sample_rate",
+#               "channels" and "audio", the same bytes `pcm` sends, as standard base64
+#               (4 bytes out per 3 in). The default, so HTTP libraries and packages can
+#               decode the body out of the box.
+#   pcm         application/octet-stream: signed 16-bit little-endian PCM, interleaved when
+#               stereo (not audio/L16, which RFC 2586 defines as big-endian)
+#   flac        audio/flac: a FLAC file (lossless, usually smaller than WAV)
+#   wav         audio/wav: a WAV file
+# Headers on every format: X-Demarc-Call-Id, X-Demarc-Segment (0-based index),
+# X-Demarc-Start-Ms, X-Demarc-Duration-Ms, X-Demarc-Last = "true" on the final piece (which
+# marks the end of the call), and the audio's shape: X-Demarc-Encoding ("pcm_s16le" for pcm and
+# pcm_base64, "flac", "wav"), X-Demarc-Sample-Rate, X-Demarc-Channels. The JSON "call_id" is
+# the session's call_id (the sender's, or a generated anon-… id if it sent none); the header
+# carries a sanitized id when that isn't a valid header value. Each is stable within a call.
+# Delivery is at-least-once: dedupe on (call id, segment).
+# 2xx = delivered; 5xx/408/429/network errors = retried with backoff; any other 4xx =
+# that segment is dropped and counted as reason="rejected".
+# [[adapter]]
+# type = "segment"
+# url = "https://your-backend.example.com/segments"
+# auth_header = "Authorization: Bearer ${DEMARC_BACKEND_TOKEN}"
+# length = "30s"                 # Whisper works in 30 s windows; shorter costs accuracy at the cuts
+# format = "pcm_base64"          # "pcm_base64" (default) | "pcm" | "flac" | "wav"
+# timeout = "30s"                # per upload
+# overflow = "buffer"            # hold audio through an outage instead of skipping it
+# [adapter.reconnect]
+# initial = "1s"
+# max = "30s"
+
+[metrics]
+# Prometheus scrapes /metrics here; "" disables the exporter. Loopback by default; the
+# exporter has no auth, so expose it only on a network you trust.
+listen = "127.0.0.1:9090"
+
+[health]
+# /healthz (liveness) and /readyz (ready: not shutting down, below max_sessions) for load
+# balancers, Kubernetes probes and the Docker HEALTHCHECK. "" disables them.
+# Loopback suffices for the HEALTHCHECK, which runs inside the container; Kubernetes probes
+# arrive from the node, so a pod needs "0.0.0.0:9091". Then restrict who can reach the port
+# (e.g. a NetworkPolicy): anyone who can connect can hold all 64 probe slots.
+listen = "127.0.0.1:9091"
+
+[log]
+level = "info"                   # trace | debug | info | warn | error
+format = "json"                  # "json" (production) | "pretty" (local dev)
